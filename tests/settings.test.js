@@ -10,10 +10,10 @@ const { EventEmitter } = require("node:events");
 class Setting {
     constructor(container) {
         container.rows.push(this);
-        this.controlEl = { createSpan: () => ({ style: {}, setText(text) { this.text = text; } }) };
-        this.descEl = { createDiv: () => ({ createEl: (_, { text }) => {
+        this.controlEl = { createSpan: () => ({ setText(text) { this.text = text; } }) };
+        this.descEl = { createDiv: () => ({ createEl: (_, { text, cls }) => {
             this.member = text;
-            return { style: {} };
+            this.memberClass = cls;
         } }) };
     }
     setName(name) { this.name = name; return this; }
@@ -81,6 +81,7 @@ test("the live connection row tracks the installed provider and recovers without
         const { connection, badge } = plugin.tab;
         assert.equal(connection.name, "Claudian");
         assert.equal(badge.text, "● 未连接");
+        assert.equal(badge.className, "u-muted");
         provider = {
             manifest: { id: "realclaudian", version: "2.3.59" },
             chatHost: { getConversationMetadata() {} },
@@ -90,6 +91,8 @@ test("the live connection row tracks the installed provider and recovers without
         assert.equal(connection.name, "Claudian 2.3.59");
         assert.equal(badge.text, "● 接口不兼容");
         assert.equal(plugin.tab.details.rows[0].member, "sessionRuntimes.getAll");
+        assert.equal(plugin.tab.details.rows[0].memberClass, "u-break-word");
+        assert.equal(badge.className, "mod-warning");
         delete provider.chatHost.getConversationMetadata;
         provider.sessionRuntimes.getAll = () => [];
         plugin.refresh();
@@ -99,6 +102,7 @@ test("the live connection row tracks the installed provider and recovers without
         plugin.refresh();
         assert.equal(badge.text, "● 已连接");
         assert.equal(plugin.tab.details.rows.length, 0);
+        assert.equal(badge.className, "mod-success");
         provider.manifest.version = "3.0.1";
         plugin.refresh();
         assert.equal(connection.name, "Claudian 3.0.1");
@@ -113,6 +117,7 @@ test("the live connection row tracks the installed provider and recovers without
         plugin.refresh();
         assert.equal(plugin.adapter, null);
         assert.equal(badge.text, "● 暂时不可用");
+        assert.equal(badge.className, "form-field-error");
         assert.equal(plugin.tab.details.rows[0].member, "sessionRuntimes.getAll");
         assert.doesNotMatch(JSON.stringify(plugin.tab.details), /private/);
         assert.equal(warn.mock.callCount(), 1);

@@ -8,11 +8,11 @@ const { listenForTitles } = require("./titles");
 
 const chinese = () => document.documentElement.lang.toLowerCase().startsWith("zh");
 const statuses = {
-    idle: ["未连接", "Disconnected", "muted"],
-    connected: ["已连接", "Connected", "success"],
-    partial: ["部分可用", "Partially available", "warning"],
-    unsupported: ["接口不兼容", "Incompatible interface", "warning"],
-    unavailable: ["暂时不可用", "Temporarily unavailable", "error"]
+    idle: ["未连接", "Disconnected", "u-muted"],
+    connected: ["已连接", "Connected", "mod-success"],
+    partial: ["部分可用", "Partially available", "mod-warning"],
+    unsupported: ["接口不兼容", "Incompatible interface", "mod-warning"],
+    unavailable: ["暂时不可用", "Temporarily unavailable", "form-field-error"]
 };
 
 const features = {
@@ -66,9 +66,9 @@ class BridgeSettings extends PluginSettingTab {
         const key = JSON.stringify([status, version, issues, language]);
         if (key === this.lastDisplay) return;
         this.lastDisplay = key;
-        const [zh, en, color] = statuses[status];
+        const [zh, en, className] = statuses[status];
         this.connection.setName(version ? "Claudian " + version : "Claudian");
-        this.badge.style.color = "var(--text-" + color + ")";
+        this.badge.className = className;
         this.badge.setText("● " + (language === 0 ? zh : en));
         this.details.empty();
         this.details.hidden = !issues.length;
@@ -76,8 +76,7 @@ class BridgeSettings extends PluginSettingTab {
             const retry = area === "tabs" || area === "titles" ? guidance.hover : guidance.temporary;
             const help = guidance[area] ?? (temporary ? retry : guidance.missing);
             const row = new Setting(this.details).setName(features[area][language]).setDesc(help[language]);
-            const code = row.descEl.createDiv().createEl("code", { text: member });
-            code.style.overflowWrap = "anywhere";
+            row.descEl.createDiv().createEl("code", { text: member, cls: "u-break-word" });
         }
     }
 
