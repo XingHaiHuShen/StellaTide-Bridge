@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash, randomBytes } = require("node:crypto");
 const net = require("node:net");
-const { once } = require("node:events");
+const { EventEmitter, once } = require("node:events");
 const { setImmediate } = require("node:timers/promises");
 const { listenForTitles, reply } = require("../src/titles");
 
@@ -31,15 +31,54 @@ test("malformed or excessive queries never access Claudian metadata", () => {
     assert.equal(listenForTitles("../invalid", assert.fail), undefined);
 });
 
+test("the optional title pipe reports outages, retries once per interval and stops on unload",
+    { skip: process.platform !== "win32" }, t => {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const states = [];
+        const servers = [];
+        t.mock.method(net, "createServer", () => {
+            const server = new EventEmitter();
+            servers.push(server);
+            server.listen = () => {
+                if (servers.length === 1) throw Error("sensitive pipe name");
+                if (servers.length > 2) server.emit("listening");
+            };
+            server.close = () => { server.closed = true; };
+            return server;
+        });
+        const stop = listenForTitles("a".repeat(16), assert.fail, (...args) => states.push(args));
+        assert.deepEqual(states, [[false]]);
+        t.mock.timers.tick(4999);
+        assert.equal(servers.length, 1);
+        t.mock.timers.tick(1);
+        servers[1].emit("error", Error("sensitive name"));
+        servers[1].emit("error", Error("another event"));
+        servers[1].emit("listening");
+        assert.equal(servers[1].closed, true);
+        assert.ok(states.every(args => args.length === 1 && args[0] === false));
+        t.mock.timers.tick(5000);
+        assert.equal(servers.length, 3);
+        assert.deepEqual(states.at(-1), [true]);
+        servers[2].emit("error", Error("disconnected"));
+        assert.deepEqual(states.at(-1), [false]);
+        stop();
+        const count = states.length;
+        servers[2].emit("listening");
+        t.mock.timers.tick(60000);
+        assert.equal(states.length, count);
+        assert.equal(servers.length, 3);
+    });
+
 test("a fragmented Windows pipe request survives lookup errors and closes after its one response",
     { skip: process.platform !== "win32", timeout: 5000 }, async t => {
         const vault = randomBytes(8).toString("hex");
         const name = "\\\\.\\pipe\\StellaTide.Titles.v1." + vault;
         let count = 0;
+        const states = [];
         const stop = listenForTitles(vault, (keyFor, wanted) => {
             if (++count === 1) throw Error("provider temporarily unavailable");
             return new Map([[keyFor(thread), wanted.has(key) ? "会话" : "wrong"]]);
-        });
+        }, value => states.push(value));
         t.after(stop);
         const payload = Buffer.from(JSON.stringify(request));
         const prefix = Buffer.alloc(4);
@@ -68,4 +107,5 @@ test("a fragmented Windows pipe request survives lookup errors and closes after 
         assert.equal(result.readUInt32LE(), result.length - 4);
         assert.deepEqual(JSON.parse(result.toString("utf8", 4)), [[key, "会话"]]);
         assert.equal(count, 2);
+        assert.deepEqual(states, [true]);
     });

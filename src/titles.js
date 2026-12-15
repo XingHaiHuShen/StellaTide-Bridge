@@ -23,10 +23,10 @@ function reply(request, lookup) {
     return rows;
 }
 
-function listenForTitles(vaultId, lookup) {
+function listenForTitles(vaultId, lookup, availability = () => {}) {
     if (process.platform !== "win32" || typeof vaultId !== "string" || !/^[a-f0-9]{16}$/.test(vaultId)) return;
     const clients = new Set();
-    const server = net.createServer(socket => {
+    function accept(socket) {
         clients.add(socket);
         const timeout = setTimeout(() => socket.destroy(), 1000);
         socket.once("close", () => {
@@ -54,18 +54,44 @@ function listenForTitles(vaultId, lookup) {
                 socket.destroy();
             }
         });
-    });
-    server.maxConnections = 4;
-    // Title lookup is optional. Never interrupt receipt delivery for a busy pipe.
-    server.on("error", () => {});
-    try {
-        server.listen("\\\\.\\pipe\\StellaTide.Titles.v1." + vaultId);
-    } catch {
-        return;
     }
-    return () => {
+
+    // Only retry this channel. Do not reset read observers on a busy pipe.
+    let server;
+    let retry;
+    let stopped = false;
+    function close() {
+        const previous = server;
+        server = undefined;
         for (const socket of clients) socket.destroy();
-        server.close();
+        previous?.close();
+    }
+    function listen() {
+        if (stopped) return;
+        let attempt;
+        function failed() {
+            if (stopped || server !== attempt) return;
+            close();
+            availability(false);
+            retry = setTimeout(listen, 5000);
+        }
+        try {
+            attempt = server = net.createServer(accept);
+            attempt.maxConnections = 4;
+            attempt.on("error", failed);
+            attempt.once("listening", () => {
+                if (server === attempt && !stopped) availability(true);
+            });
+            attempt.listen("\\\\.\\pipe\\StellaTide.Titles.v1." + vaultId);
+        } catch {
+            failed();
+        }
+    }
+    listen();
+    return () => {
+        stopped = true;
+        clearTimeout(retry);
+        close();
     };
 }
 

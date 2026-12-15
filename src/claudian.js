@@ -6,32 +6,93 @@ const isId = value => typeof value === "string" && nativeId.test(value) &&
 
 // Check capabilities, never a release number. An empty pool is valid before
 // the first Codex chat opens. Never instantiate a model just to probe it.
-function supportsProvider(plugin) {
-    if (plugin?.manifest?.id !== "realclaudian" || plugin._loaded === false) return false;
+function providerIssue(plugin) {
+    if (plugin?.manifest?.id !== "realclaudian" || plugin._loaded === false) return "realclaudian";
     const pool = plugin.sessionRuntimes;
-    return typeof pool?.getAll === "function" && typeof pool.get === "function" &&
-        typeof plugin.chatHost?.getConversationMetadata === "function";
+    if (typeof pool?.getAll !== "function") return "sessionRuntimes.getAll";
+    if (typeof pool.get !== "function") return "sessionRuntimes.get";
+    if (typeof plugin.chatHost?.getConversationMetadata !== "function") return "chatHost.getConversationMetadata";
 }
 
-function supportsView(rt, model) {
+// Only names supplied by this adapter can reach Settings. Never display a
+// provider's error message, keys from a runtime, or the value of a field.
+class InterfaceError extends Error {
+    constructor(member, temporary = false) {
+        super();
+        this.member = member;
+        this.temporary = temporary;
+    }
+}
+
+function check(condition, member) {
+    if (!condition) throw new InterfaceError(member);
+}
+
+// Observations must finish in the same synchronous view of the session.
+function readSync(member, read) {
+    let value;
+    try { value = read(); }
+    catch { throw new InterfaceError(member, true); }
+    if (value instanceof Promise) {
+        value.catch(() => {});
+        throw new InterfaceError(member);
+    }
+    return value;
+}
+
+function problem(area, error, fallback) {
+    return error instanceof InterfaceError ? { area, member: error.member, temporary: error.temporary } :
+        { area, member: fallback, temporary: true };
+}
+
+function runtimesOf(pool) {
+    const all = readSync("sessionRuntimes.getAll", () => pool.getAll());
+    check(typeof all === "object" && typeof all?.[Symbol.iterator] === "function", "sessionRuntimes.getAll");
+    return all;
+}
+
+function runtimeFor(pool, id) {
+    return readSync("sessionRuntimes.get", () => pool.get(id));
+}
+
+function checkView(rt, model) {
     const state = model.state;
     const pending = model.inlinePrompts?.pending;
-    return Number.isSafeInteger(rt.identityRevision) && Number.isSafeInteger(rt.turns?.streamGeneration) &&
-        typeof rt.turns.isActive === "boolean" && typeof rt.turns.subscribe === "function" &&
-        typeof rt.attention?.subscribe === "function" && rt.attention.attention !== undefined &&
-        typeof rt.subscribeHydrated === "function" && typeof rt.isDisposed === "boolean" &&
-        typeof rt.isMainWorking === "boolean" && typeof rt.isConversationBusy === "boolean" &&
-        rt.executionCoordinator && "snapshot" in rt.executionCoordinator &&
-        typeof model.hydrationState === "string" && model.historyRefresh !== undefined &&
-        "presentation" in model && (!model.presentation || typeof model.presentation.isVisible === "function") &&
-        typeof pending?.get === "function" && typeof pending[Symbol.iterator] === "function" &&
-        Number.isSafeInteger(pending.size) && state?.response?.messageId !== undefined &&
-        "messages" in state && typeof model.hasQueuedInput === "boolean" &&
-        typeof state.hasPendingConversationSave === "boolean" &&
-        typeof model.conversationController?.hasPendingPersistence === "boolean";
+    check(Number.isSafeInteger(rt.identityRevision), "identityRevision");
+    check(Number.isSafeInteger(rt.turns?.streamGeneration), "turns.streamGeneration");
+    check(typeof rt.turns.isActive === "boolean", "turns.isActive");
+    check(typeof rt.turns.subscribe === "function", "turns.subscribe");
+    check(typeof rt.attention?.subscribe === "function", "attention.subscribe");
+    check(rt.attention.attention !== undefined, "attention.attention");
+    check(typeof rt.subscribeHydrated === "function", "subscribeHydrated");
+    check(typeof rt.isDisposed === "boolean", "isDisposed");
+    check(typeof rt.isMainWorking === "boolean", "isMainWorking");
+    check(typeof rt.isConversationBusy === "boolean", "isConversationBusy");
+    // Both getters allocate copies. Only read their values when identifying
+    // a run or matching the final bubble, never just to check a hidden tab.
+    check(rt.executionCoordinator && "snapshot" in rt.executionCoordinator, "executionCoordinator.snapshot");
+    check(typeof model.hydrationState === "string", "hydrationState");
+    check(model.historyRefresh !== undefined, "historyRefresh");
+    check("presentation" in model, "presentation");
+    check(!model.presentation || typeof model.presentation.isVisible === "function", "presentation.isVisible");
+    check(typeof pending?.get === "function" && typeof pending[Symbol.iterator] === "function" &&
+        Number.isSafeInteger(pending.size), "inlinePrompts.pending");
+    check(state?.response?.messageId !== undefined, "state.response.messageId");
+    check("messages" in state, "state.messages");
+    check(typeof model.hasQueuedInput === "boolean", "hasQueuedInput");
+    check(typeof state.hasPendingConversationSave === "boolean", "state.hasPendingConversationSave");
+    check(typeof model.conversationController?.hasPendingPersistence === "boolean",
+        "conversationController.hasPendingPersistence");
+}
+
+function messagesFor(model) {
+    const messages = readSync("state.messages", () => model.state.messages);
+    check(Array.isArray(messages), "state.messages");
+    return messages;
 }
 
 function mainThreadId(id, metadata) {
+    check(metadata == null || typeof metadata.providerId === "string", "chatHost.getConversationMetadata");
     const state = metadata?.providerState;
     if (metadata?.providerId !== "codex" || metadata.origin || state?.forkSource || state?.pendingForkTarget ||
         (metadata.id != null && metadata.id !== id)) return;
@@ -41,34 +102,89 @@ function mainThreadId(id, metadata) {
     if (isId(threadId) && (metadata.sessionId == null || metadata.sessionId === threadId)) return threadId;
 }
 
-function identify(plugin, rt, metadata = plugin.chatHost.getConversationMetadata(rt.conversationId)) {
-    const conversationId = rt.conversationId;
-    const coordinator = rt.executionCoordinator;
-    const snapshot = coordinator.snapshot;
-    const threadId = mainThreadId(conversationId, metadata);
-    const source = snapshot?.providerState;
-    if (!threadId || source?.forkSource || source?.pendingForkTarget ||
-        (source?.threadId && source.threadId !== threadId)) return;
+function checkRun(active) {
+    const { run, native } = active;
+    check(typeof run?.isTerminal === "boolean", "activeRun.run");
+    check(typeof run.isCancellationRequested === "boolean", "activeRun.run.isCancellationRequested");
+    check(run.sessionInstanceId != null, "activeRun.run.sessionInstanceId");
+    check(run.turnId != null, "activeRun.run.turnId");
+    check(typeof native?.phase === "string", "activeRun.native");
+    if (native.phase === "bound" || native.phase === "completed") {
+        check(isId(native.threadId), "activeRun.native.threadId");
+        check(isId(native.turnId), "activeRun.native.turnId");
+    }
+    if (native.phase === "completed") {
+        check(typeof native.completion?.status === "string", "activeRun.native.completion.status");
+    }
+}
 
+function metadataFor(plugin, id) {
+    return readSync("chatHost.getConversationMetadata", () => plugin.chatHost.getConversationMetadata(id));
+}
+
+function identify(plugin, rt, metadata = metadataFor(plugin, rt.conversationId)) {
+    const conversationId = rt.conversationId;
+    const threadId = mainThreadId(conversationId, metadata);
+    if (!threadId) return;
+    const coordinator = rt.executionCoordinator;
+    const snapshot = readSync("executionCoordinator.snapshot", () => coordinator.snapshot);
     // A restored tab can be fully hydrated without a live execution session.
     if (snapshot === null) return { threadId };
-    if (snapshot?.providerId !== "codex" || snapshot.providerSessionId !== threadId ||
+    check(typeof snapshot?.providerId === "string", "executionCoordinator.snapshot");
+    check(typeof snapshot.status === "string", "executionCoordinator.snapshot.status");
+    const source = snapshot.providerState;
+    if (source?.forkSource || source?.pendingForkTarget || (source?.threadId && source.threadId !== threadId) ||
+        snapshot.providerId !== "codex" || snapshot.providerSessionId !== threadId ||
         snapshot.status === "invalidated" || snapshot.status === "disposed") return;
 
-    const binding = plugin.chatHost.executionPersistence.executionBindings.get(conversationId);
-    if (!binding || binding.closed || binding.providerId !== "codex") return;
+    const bindings = plugin.chatHost.executionPersistence?.executionBindings;
+    check(typeof bindings?.get === "function", "executionBindings.get");
+    const binding = readSync("executionBindings.get", () => bindings.get(conversationId));
+    if (!binding || binding.providerId !== "codex" || binding.closed === true) return;
+    check(binding.closed === false, "executionBinding.closed");
     const { bindingId, providerGeneration } = binding;
-    const leases = plugin.executionLifecycleRegistry.states.get("codex")?.leases;
+    check(bindingId != null, "executionBinding.bindingId");
+    check(providerGeneration != null, "executionBinding.providerGeneration");
+    const providers = plugin.executionLifecycleRegistry?.states;
+    check(typeof providers?.get === "function", "executionLifecycleRegistry.states.get");
+    const provider = readSync("executionLifecycleRegistry.states.get", () => providers.get("codex"));
+    if (!provider) return;
+    const leases = provider.leases;
+    check(typeof leases?.[Symbol.iterator] === "function", "codex.leases");
+    check(typeof coordinator.isEventContextCurrent === "function", "executionCoordinator.isEventContextCurrent");
     let session;
-    for (const lease of leases ?? []) {
-        if (lease.owner !== "chat" || !lease.isCurrent()) continue;
+    for (const lease of leases) {
+        if (lease?.owner !== "chat" || !lease.session) continue;
         const candidate = lease.session;
-        if (candidate.providerId !== "codex" || candidate.disposal?.started !== false ||
-            candidate.activeRun === undefined || (candidate.activeRun && !candidate.activeRun.native) ||
-            candidate.config.lifecycle !== "persistent" || candidate.threadId !== threadId ||
-            !coordinator.isEventContextCurrent({ conversationId, bindingId, providerGeneration, session: candidate })) continue;
-        const thread = candidate.connection.scope?.threads.get(threadId);
-        if (session || thread?.parentId != null || thread?.abandoned) return;
+        // Other views can have a lease for this same thread. Only inspect the
+        // session the coordinator recognizes for this exact binding.
+        const bound = readSync("executionCoordinator.isEventContextCurrent", () =>
+            coordinator.isEventContextCurrent({ conversationId, bindingId, providerGeneration, session: candidate }));
+        check(typeof bound === "boolean", "executionCoordinator.isEventContextCurrent");
+        if (!bound || candidate.providerId !== "codex" || candidate.threadId !== threadId) continue;
+        check(typeof lease.isCurrent === "function", "lease.isCurrent");
+        const current = readSync("lease.isCurrent", () => lease.isCurrent());
+        check(typeof current === "boolean", "lease.isCurrent");
+        if (!current) continue;
+        check(typeof candidate.disposal?.started === "boolean", "disposal.started");
+        if (candidate.disposal.started) continue;
+        check(typeof candidate.config?.lifecycle === "string", "config.lifecycle");
+        if (candidate.config.lifecycle !== "persistent") continue;
+        // A closing connection may lose its scope. Never infer a root thread
+        // from missing data, or a current binding from a truthy promise.
+        const scope = candidate.connection?.scope;
+        check(scope !== undefined, "connection.scope");
+        if (scope === null) return;
+        check(typeof scope.threads?.get === "function", "scope.threads.get");
+        const thread = readSync("scope.threads.get", () => scope.threads.get(threadId));
+        if (!thread || session) return;
+        check(thread.parentId !== undefined, "thread.parentId");
+        if (thread.parentId !== null) return;
+        check(typeof thread.abandoned === "boolean", "thread.abandoned");
+        if (thread.abandoned) return;
+        const active = readSync("activeRun", () => candidate.activeRun);
+        check(active !== undefined, "activeRun");
+        if (active !== null) check(candidate.sessionInstanceId != null, "sessionInstanceId");
         session = candidate;
     }
     if (session) return { threadId, session, bindingId };
@@ -80,27 +196,39 @@ function cleanTitle(raw) {
 
 // A custom tab label is separate from the saved conversation title. Collect
 // identities once per hover, and only read labels for a verified target runtime.
-function openTabs(host) {
+function openTabs(host, report) {
     const tabs = new Map();
+    let member = "chatHost.getAllViews";
     try {
-        const views = host.getAllViews?.();
-        if (!Array.isArray(views)) return tabs;
+        const views = readSync(member, () => host.getAllViews?.());
+        check(Array.isArray(views), member);
         for (const view of views.slice(0, 32)) {
-            const manager = view.getTabManager?.();
-            const identities = manager?.getTabIdentities?.();
-            if (!Array.isArray(identities)) continue;
+            member = "getTabManager";
+            check(typeof view?.getTabManager === "function", member);
+            const manager = readSync(member, () => view.getTabManager());
+            if (!manager) continue;
+            member = "getTabIdentities";
+            const identities = readSync(member, () => manager.getTabIdentities?.());
+            check(Array.isArray(identities), member);
+            member = "isTabLive";
+            check(typeof manager.isTabLive === "function", member);
             for (const tab of identities.slice(0, 256)) {
-                if (tab?.providerId !== "codex" || tab.lifecycleState !== "open" ||
-                    !tab.conversationId || !tab.id || !manager.isTabLive?.(tab.id)) continue;
+                if (tab?.providerId !== "codex" || tab.lifecycleState !== "open" || !tab.conversationId || !tab.id) continue;
+                const live = readSync(member, () => manager.isTabLive(tab.id));
+                check(typeof live === "boolean", member);
+                if (!live) continue;
                 if (!tabs.has(tab.conversationId)) tabs.set(tab.conversationId, []);
                 tabs.get(tab.conversationId).push(tab);
             }
         }
-    } catch { tabs.clear(); }
+    } catch (error) {
+        report(problem("tabs", error, member));
+        tabs.clear();
+    }
     return tabs;
 }
 
-function tabLabel(tabs, rt) {
+function tabLabel(tabs, rt, report) {
     let label;
     try {
         for (const tab of tabs.get(rt.conversationId) ?? []) {
@@ -110,27 +238,31 @@ function tabLabel(tabs, rt) {
             if (label && label !== value) return;
             label = value;
         }
-    } catch { return; }
+    } catch (error) {
+        report(problem("tabs", error, "tab.label"));
+        return;
+    }
     return label;
 }
 
 // Hover lookups must not hydrate a model, visit a tab or update the read observers.
 // Claudian's synchronous metadata excludes messages. Only a requested, exact
 // native thread may supply a title, including after its tab has closed.
-function lookupTitles(plugin, pool, keyFor, wanted) {
+function lookupTitles(plugin, pool, keyFor, wanted, issues) {
     const limit = 256;
     const found = new Map();
     const open = new Set();
+    const report = issue => issues.set(issue.area, issue);
     let tabs;
     function lookup(id, rt) {
         if (typeof id !== "string" || !id) return;
         const revision = rt?.identityRevision;
         const coordinator = rt?.executionCoordinator;
         if (rt && (rt.providerId !== "codex" || rt.isDisposed !== false ||
-            !Number.isSafeInteger(revision) || !coordinator || pool.get(id) !== rt)) return;
-        if (!rt && (open.has(id) || pool.get(id))) return;
+            !Number.isSafeInteger(revision) || !coordinator || runtimeFor(pool, id) !== rt)) return;
+        if (!rt && (open.has(id) || runtimeFor(pool, id))) return;
 
-        const meta = plugin.chatHost.getConversationMetadata(id);
+        const meta = metadataFor(plugin, id);
         const threadId = mainThreadId(id, meta);
         if (!threadId || !meta.providerState?.threadId) return;
         const key = keyFor(threadId);
@@ -141,40 +273,50 @@ function lookupTitles(plugin, pool, keyFor, wanted) {
             const session = identity.session;
             if (session) {
                 const active = session.activeRun;
+                if (active) checkRun(active);
                 const activeThread = active?.native.threadId;
                 if (session.connection.scope?.threads.get(threadId)?.parentId !== null ||
                     (active && (active.run.sessionInstanceId !== session.sessionInstanceId ||
                         (activeThread && activeThread !== threadId)))) return;
             }
         }
-        const label = rt && tabLabel(tabs ??= openTabs(plugin.chatHost), rt);
+        // A hover for another vault never exercises this vault's tab API.
+        if (rt && !tabs) {
+            issues.delete("tabs");
+            tabs = openTabs(plugin.chatHost, report);
+        }
+        const label = rt && tabLabel(tabs, rt, report);
         const title = label || cleanTitle(meta.title);
         if (!title) return;
         if (rt && (rt.isDisposed || rt.identityRevision !== revision || rt.conversationId !== id ||
             rt.executionCoordinator !== coordinator)) return;
-        if (rt ? pool.get(id) !== rt : pool.get(id)) return;
+        const current = runtimeFor(pool, id);
+        if (rt ? current !== rt : current) return;
         found.set(key, found.has(key) && found.get(key) !== title ? null : title);
     }
     let count = 0;
-    for (const rt of pool.getAll()) {
+    for (const rt of runtimesOf(pool)) {
         if (++count > limit) break;
         try {
             const id = rt.conversationId;
             open.add(id);
             lookup(id, rt);
-        } catch { /* A single unavailable runtime must not affect the other titles. */ }
+        } catch (error) { report(problem("titles", error, "chatHost.getConversationMetadata")); }
     }
     // Also check loaded summaries for conflicting aliases of the same native thread.
     let list;
-    try { list = plugin.chatHost.getConversationList?.(); }
-    catch { return found; }
-    if (Array.isArray(list)) {
-        for (let i = 0; i < Math.min(limit, list.length); i++) {
-            try {
-                const item = list[i];
-                if (item?.providerId === "codex" && !item.origin) lookup(item.id);
-            } catch { /* Skip unloaded or incompatible metadata. */ }
-        }
+    try {
+        list = readSync("chatHost.getConversationList", () => plugin.chatHost.getConversationList?.());
+        check(Array.isArray(list), "chatHost.getConversationList");
+    } catch (error) {
+        report(problem("titles", error, "chatHost.getConversationList"));
+        return found;
+    }
+    for (let i = 0; i < Math.min(limit, list.length); i++) {
+        try {
+            const item = list[i];
+            if (item?.providerId === "codex" && !item.origin) lookup(item.id);
+        } catch (error) { report(problem("titles", error, "chatHost.getConversationMetadata")); }
     }
     return found;
 }
@@ -183,8 +325,11 @@ function lookupTitles(plugin, pool, keyFor, wanted) {
 function viewVisibility(model) {
     const view = model.presentation;
     if (!view) return;
-    if (!view.isVisible()) return false;
+    const visible = readSync("presentation.isVisible", () => view.isVisible());
+    check(typeof visible === "boolean", "presentation.isVisible");
+    if (!visible) return false;
     const el = view.messagesEl;
+    check(el !== undefined, "presentation.messagesEl");
     if (!el) return;
     const doc = el.ownerDocument;
     if (!doc.hasFocus() || doc.visibilityState !== "visible") return false;
@@ -210,22 +355,29 @@ function waiting(model, session, turn, approvals) {
     let question = false;
     let approval = false;
     if (session.activeRun && !session.activeRun.run.isTerminal) {
-        for (const [key, request] of session.serverRequestRouter.pendingByNativeKey) {
+        const requests = session.serverRequestRouter?.pendingByNativeKey;
+        check(typeof requests?.[Symbol.iterator] === "function", "serverRequestRouter.pendingByNativeKey");
+        for (const [key, request] of requests) {
             if (!key.startsWith(threadId + "\0")) continue;
-            const id = request.interaction.interactionId;
+            const id = request?.interaction?.interactionId;
+            check(typeof id === "string", "interaction.interactionId");
             const kind = pending.get(id)?.kind;
             if (kind === "approval") approvals.add(id);
             approval ||= kind === "approval";
             question ||= kind === "question";
         }
     }
+    let messages;
     for (const [id, prompt] of pending) {
-        if (prompt.kind === "async-question" && ownsQuestion(model.state.messages, scope, id)) question = true;
+        check(typeof prompt?.kind === "string", "inlinePrompts.pending.kind");
+        if (prompt.kind === "async-question" && !question) {
+            question = ownsQuestion(messages ??= messagesFor(model), scope, id);
+        }
     }
     if (approval || question) return { threadId, turnId, approval, question };
 }
 
-function watch(rt, model, changed, first) {
+function watch(rt, model, changed, first, report) {
     const unsubscribe = [];
     const state = {
         model, revision: rt.identityRevision, conversationId: rt.conversationId, approvals: new Set(),
@@ -239,19 +391,26 @@ function watch(rt, model, changed, first) {
             }
         }
     };
+    let member = "turns.subscribe";
     try {
         unsubscribe.push(rt.turns.subscribe(changed));
+        check(typeof unsubscribe[0] === "function", member);
+        member = "attention.subscribe";
         unsubscribe.push(rt.attention.subscribe(changed));
+        check(typeof unsubscribe[1] === "function", member);
+        member = "subscribeHydrated";
         unsubscribe.push(rt.subscribeHydrated(changed));
-        if (unsubscribe.every(stop => typeof stop === "function")) return state;
-    } catch { /* A partially installed observer must be unwound as well. */ }
-    state.dispose();
+        check(typeof unsubscribe[2] === "function", member);
+        return state;
+    } catch (error) {
+        state.dispose();
+        report(problem("activity", error, member));
+    }
 }
 
-function sameView(rt, state, pool) {
-    return !rt.isDisposed && rt.providerId === "codex" && rt.identityRevision === state.revision &&
-        rt.conversationId === state.conversationId && pool.get(state.conversationId) === rt &&
-        rt.peekModel === state.model && rt.turns === state.turns && rt.attention === state.attention &&
+function sameView(rt, model, state) {
+    return rt.identityRevision === state.revision && rt.conversationId === state.conversationId &&
+        model === state.model && rt.turns === state.turns && rt.attention === state.attention &&
         rt.executionCoordinator === state.coordinator;
 }
 
@@ -261,8 +420,7 @@ function trackRun(state, { threadId, session, bindingId }) {
     const active = session?.activeRun;
     if (active && state.live?.active !== active) {
         const { sessionInstanceId } = session;
-        const scope = "requested:" + sessionInstanceId + ":" + active.run.turnId;
-        state.live = { threadId, scope, bindingId, sessionInstanceId, active };
+        state.live = { threadId, bindingId, sessionInstanceId, active };
     }
     const live = state.live;
     if (!live) return true;
@@ -271,10 +429,12 @@ function trackRun(state, { threadId, session, bindingId }) {
     // Only a confirmed success can survive detachment. A failure still needs its live binding.
     const observed = live.active;
     if (!observed) return live.outcome === "completed" || (!!session && live.outcome === "failed");
-    if (!session && !observed.run.isTerminal) return false;
+    if (!session && observed.run?.isTerminal === false) return false;
     if (!active) live.active = undefined;
     // Claudian replaces native on the same run as its turn is bound and finished.
+    checkRun(observed);
     const { run, native } = observed;
+    live.scope ??= "requested:" + live.sessionInstanceId + ":" + run.turnId;
     if ((native?.phase !== "bound" && native?.phase !== "completed") ||
         native.threadId !== threadId || !isId(native.turnId) || run.isCancellationRequested ||
         run.sessionInstanceId !== live.sessionInstanceId || (live.turnId && live.turnId !== native.turnId)) return false;
@@ -286,7 +446,7 @@ function trackRun(state, { threadId, session, bindingId }) {
     return !!session || live.outcome === "completed";
 }
 
-function observe(plugin, rt, state, onRead) {
+function observe(plugin, rt, state, onRead, report) {
     const { model } = state;
     state.approvals.clear();
     if (model.hydrationState !== "ready" || model.historyRefresh || rt.isConversationBusy) return;
@@ -311,10 +471,23 @@ function observe(plugin, rt, state, onRead) {
         state.live = undefined;
         state.newTurn = true;
     }
-    if (!trackRun(state, identity)) return;
+    try {
+        if (!trackRun(state, identity)) return;
+    } catch (error) {
+        // Keep the observed run. Dropping it would let a later visit mistake
+        // an unverified terminal result for ordinary restored history.
+        report(problem("activity", error, "activeRun"));
+        return;
+    }
     const live = state.live;
     if (model.inlinePrompts.pending.size) {
-        if (live && session) return waiting(model, session, live, state.approvals);
+        if (live && session) {
+            try { return waiting(model, session, live, state.approvals); }
+            catch (error) {
+                state.approvals.clear();
+                report(problem("waits", error, "serverRequestRouter.pendingByNativeKey"));
+            }
+        }
         return;
     }
     if (!visible) return;
@@ -336,7 +509,7 @@ function visibleResult(rt, state, { threadId, session }) {
         model.hasQueuedInput || model.state.hasPendingConversationSave ||
         model.conversationController.hasPendingPersistence) return;
 
-    const last = model.state.messages.at(-1);
+    const last = messagesFor(model).at(-1);
     if (last?.role !== "assistant" || last.isInterrupt || last.turnId?.startsWith("background:")) return;
     let turnId = last.assistantMessageId;
     let outcome = "completed";
@@ -361,57 +534,76 @@ function createAdapter(plugin, onRead, onChanged, isCurrentProvider = () => true
     const baselines = new Set();
     let first = true;
     let disposed = false;
-    let compatible = true;
-    const connected = () => !disposed && isCurrentProvider() && supportsProvider(plugin) &&
+    // One actionable fault per feature, never one entry per conversation.
+    const issues = new Map();
+    const hoverIssues = new Map();
+    const report = issue => {
+        if (!issues.has(issue.area)) issues.set(issue.area, issue);
+    };
+    const connected = () => !disposed && isCurrentProvider() && !providerIssue(plugin) &&
         plugin.sessionRuntimes === pool;
+    function unwatch(rt) {
+        const state = watched.get(rt);
+        if (!state) return;
+        baselines.add(state.conversationId);
+        state.dispose();
+        watched.delete(rt);
+    }
+    function sampleView(rt) {
+        let id;
+        try {
+            id = rt?.conversationId;
+            if (rt?.isDisposed === true || !id) return unwatch(rt);
+            check(typeof rt.providerId === "string", "providerId");
+            if (rt.providerId !== "codex" || runtimeFor(pool, id) !== rt) return unwatch(rt);
+            if (first) baselines.add(id);
+            check("peekModel" in rt, "peekModel");
+            const model = readSync("peekModel", () => rt.peekModel);
+            if (watched.has(rt) && !sameView(rt, model, watched.get(rt))) unwatch(rt);
+            if (!model) return;
+            checkView(rt, model);
+            if (!watched.has(rt)) {
+                const state = watch(rt, model, onChanged, baselines.has(id), report);
+                if (!state) {
+                    baselines.add(id);
+                    return;
+                }
+                watched.set(rt, state);
+                baselines.delete(id);
+            }
+            return observe(plugin, rt, watched.get(rt), onRead, report);
+        } catch (error) {
+            // Resume with a fresh history baseline, never as an implicit visit.
+            unwatch(rt);
+            if (id) baselines.add(id);
+            report(problem("activity", error, "SessionRuntime"));
+        }
+    }
     function sample() {
+        issues.clear();
         if (!connected()) {
-            compatible = false;
+            report({ area: "provider", member: "sessionRuntimes" });
             dispose();
             return [];
         }
-        compatible = true;
-        const all = pool.getAll();
-        if (typeof all?.[Symbol.iterator] !== "function") {
-            compatible = false;
+        let runtimes;
+        try { runtimes = new Set(runtimesOf(pool)); }
+        catch (error) {
+            const issue = problem("provider", error, "sessionRuntimes.getAll");
+            if (issue.temporary) throw error;
+            report(issue);
             reset();
             return [];
         }
-        const runtimes = new Set(all);
         const waits = new Map();
-        for (const [rt, state] of watched) {
-            if (!runtimes.has(rt) || !sameView(rt, state, pool)) {
-                baselines.add(state.conversationId);
-                state.dispose();
-                watched.delete(rt);
-            }
-        }
+        for (const rt of watched.keys()) if (!runtimes.has(rt)) unwatch(rt);
         // A restored or replaced tab can stay without a model for several polls.
-        for (const id of baselines) if (!pool.get(id)) baselines.delete(id);
+        for (const id of baselines) {
+            try { if (!runtimeFor(pool, id)) baselines.delete(id); }
+            catch (error) { report(problem("activity", error, "sessionRuntimes.get")); }
+        }
         for (const rt of runtimes) {
-            if (rt.isDisposed || rt.providerId !== "codex" || !rt.conversationId ||
-                pool.get(rt.conversationId) !== rt) continue;
-            if (first) baselines.add(rt.conversationId);
-            const model = rt.peekModel;
-            if (!("peekModel" in rt) || (model && !supportsView(rt, model))) {
-                compatible = false;
-                baselines.add(rt.conversationId);
-                watched.get(rt)?.dispose();
-                watched.delete(rt);
-                continue;
-            }
-            if (!model) continue;
-            if (!watched.has(rt)) {
-                const state = watch(rt, model, onChanged, baselines.has(rt.conversationId));
-                if (!state) {
-                    compatible = false;
-                    baselines.add(rt.conversationId);
-                    continue;
-                }
-                watched.set(rt, state);
-                baselines.delete(rt.conversationId);
-            }
-            const item = observe(plugin, rt, watched.get(rt), onRead);
+            const item = sampleView(rt);
             if (!item) continue;
             const key = item.threadId + "/" + item.turnId;
             const existing = waits.get(key);
@@ -429,6 +621,7 @@ function createAdapter(plugin, onRead, onChanged, isCurrentProvider = () => true
         for (const state of watched.values()) state.dispose();
         watched.clear();
         baselines.clear();
+        hoverIssues.clear();
         first = true;
     }
     function dispose() {
@@ -447,13 +640,22 @@ function createAdapter(plugin, onRead, onChanged, isCurrentProvider = () => true
     function titles(keyFor, wanted) {
         try {
             if (wanted.size && connected()) {
-                const matches = lookupTitles(plugin, pool, keyFor, wanted);
+                // Recheck only on demand. Polling must neither read titles nor
+                // erase an error from the last hover.
+                hoverIssues.delete("titles");
+                const matches = lookupTitles(plugin, pool, keyFor, wanted, hoverIssues);
                 if (connected()) return matches;
             }
-        } catch { /* A failed optional lookup cannot disable waits or receipts. */ }
+        } catch (error) {
+            hoverIssues.set("titles", problem("titles", error, "sessionRuntimes.getAll"));
+        }
         return new Map();
     }
-    return { sample, dispose, settledApproval, titles, get compatible() { return compatible; } };
+    return {
+        sample, dispose, settledApproval, titles,
+        get compatible() { return !disposed && !issues.size; },
+        get issues() { return [...issues.values(), ...hoverIssues.values()]; }
+    };
 }
 
-module.exports = { createAdapter, supportsProvider };
+module.exports = { createAdapter, providerIssue };

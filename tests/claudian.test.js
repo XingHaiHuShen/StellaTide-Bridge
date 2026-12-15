@@ -67,6 +67,7 @@ function fixture(conversationId = "internal", isCurrentProvider) {
         sessionRuntimes: { getAll: () => [...pool.values()], get: id => pool.get(id) },
         chatHost: {
             getConversationMetadata: id => id === conversationId ? metadata : undefined,
+            getConversationList: () => [], getAllViews: () => [],
             executionPersistence: { executionBindings: new Map([[rt.conversationId, binding]]) }
         },
         executionLifecycleRegistry: { states: new Map([["codex", { leases }]]) }
@@ -77,9 +78,9 @@ function fixture(conversationId = "internal", isCurrentProvider) {
     function start(id = turnId) {
         rt.turns.streamGeneration++;
         rt.turns.isActive = true;
-        rt.executionCoordinator.snapshot = { providerId: "codex", providerSessionId: threadId };
+        rt.executionCoordinator.snapshot = { providerId: "codex", providerSessionId: threadId, status: "executing" };
         model.state.messages = [{ role: "assistant", turnId: scope }];
-        const run = { sessionInstanceId: "instance", turnId: "local", isTerminal: false,
+        const run = { sessionInstanceId: "instance", turnId: "local", isTerminal: false, isCancellationRequested: false,
             get events() { return forbidden(); } };
         const native = id ? { phase: "bound", threadId, turnId: id } : { phase: "submitted", threadId };
         session.activeRun = { run, native };
@@ -106,7 +107,7 @@ function fixture(conversationId = "internal", isCurrentProvider) {
     }
     return { plugin, rt, lease, leases, model, binding, session, metadata, thread, pending, doc,
         pool, reads, listeners, changes: () => changes, start, finish, prompt, visit, ...adapter,
-        get compatible() { return adapter.compatible; } };
+        get compatible() { return adapter.compatible; }, get issues() { return adapter.issues; } };
 }
 
 const titleKey = id => id === threadId ? "wanted" : "other";
@@ -894,4 +895,275 @@ test("a replaced provider cannot publish a receipt through a stale adapter", () 
     assert.equal(f.compatible, false);
     assert.deepEqual(f.reads, []);
     assert.equal(f.listeners.size, 0);
+});
+
+test("diagnostics name the missing contract and never certify a turn without root evidence", () => {
+    for (const [member, change] of [
+        ["executionCoordinator.snapshot.status", f => delete f.rt.executionCoordinator.snapshot.status],
+        ["executionBindings.get", f => delete f.plugin.chatHost.executionPersistence],
+        ["executionBinding.closed", f => delete f.binding.closed],
+        ["executionCoordinator.isEventContextCurrent", f => f.rt.executionCoordinator.isEventContextCurrent = () => Promise.resolve(false)],
+        ["executionLifecycleRegistry.states.get", f => delete f.plugin.executionLifecycleRegistry],
+        ["codex.leases", f => delete f.plugin.executionLifecycleRegistry.states.get("codex").leases],
+        ["lease.isCurrent", f => f.lease.isCurrent = () => ({})],
+        ["disposal.started", f => delete f.session.disposal],
+        ["activeRun", f => delete f.session.activeRun],
+        ["activeRun.run", f => delete f.session.activeRun.run],
+        ["activeRun.run.isCancellationRequested", f => delete f.session.activeRun.run.isCancellationRequested],
+        ["activeRun.native", f => delete f.session.activeRun.native],
+        ["connection.scope", f => delete f.session.connection.scope],
+        ["scope.threads.get", f => delete f.session.connection.scope.threads],
+        ["thread.parentId", f => delete f.thread.parentId],
+        ["thread.abandoned", f => delete f.thread.abandoned]
+    ]) {
+        const f = fixture("private-conversation");
+        f.start();
+        f.prompt("private-operation", "approval");
+        change(f);
+        assert.deepEqual(f.sample(), [], member);
+        assert.ok(f.issues.some(x => x.member === member), member);
+        assert.doesNotMatch(JSON.stringify(f.issues), /private|11111111|22222222/);
+        f.pending.clear();
+        if (f.session.activeRun?.native && f.session.activeRun?.run) f.finish();
+        f.visit();
+        assert.deepEqual(f.reads, [], member);
+        f.dispose();
+    }
+});
+
+test("ordinary initialization, detachment and unrelated chats do not produce warnings", () => {
+    for (const change of [
+        f => f.model.hydrationState = "loading",
+        f => f.model.presentation = null,
+        f => f.rt.executionCoordinator.snapshot = null,
+        f => f.session.connection.scope = null,
+        f => f.session.connection.scope.threads.clear(),
+        f => f.binding.closed = true,
+        f => f.session.disposal.started = true,
+        f => f.session.activeRun.native = { phase: "preparing" },
+        f => f.session.activeRun.native = { phase: "ready", threadId },
+        f => f.session.activeRun.native = { phase: "submitted", threadId },
+        f => f.thread.parentId = otherId,
+        f => f.rt.providerId = "claude",
+        f => f.pool.clear()
+    ]) {
+        const f = fixture();
+        f.start();
+        change(f);
+        assert.deepEqual(f.sample(), []);
+        assert.deepEqual(f.issues, [], String(change));
+        f.dispose();
+    }
+});
+
+test("view diagnostics recover without acknowledging already visible history", () => {
+    const f = fixture();
+    const el = f.model.presentation.messagesEl;
+    const messages = f.model.state.messages;
+    for (const [member, change, restore] of [
+        ["presentation.messagesEl", () => delete f.model.presentation.messagesEl, () => f.model.presentation.messagesEl = el],
+        ["state.messages", () => f.model.state.messages = {}, () => f.model.state.messages = messages],
+        ["executionCoordinator.snapshot", () => f.rt.executionCoordinator.snapshot = undefined,
+            () => f.rt.executionCoordinator.snapshot = null],
+        ["hasQueuedInput", () => delete f.model.hasQueuedInput, () => f.model.hasQueuedInput = false]
+    ]) {
+        change();
+        f.sample();
+        assert.ok(f.issues.some(issue => issue.member === member), member);
+        restore();
+        f.sample();
+        assert.deepEqual(f.issues, []);
+        assert.deepEqual(f.reads, []);
+    }
+    f.visit();
+    assert.deepEqual(f.reads, [completed]);
+    f.dispose();
+});
+
+test("a broken view cannot drop another chat's wait, listeners or completion", () => {
+    const f = fixture("bad");
+    const g = fixture("healthy");
+    const host = f.plugin.chatHost;
+    host.getConversationMetadata = id => id === "bad" ? f.metadata : g.metadata;
+    host.executionPersistence.executionBindings.set("healthy", g.binding);
+    f.pool.set("healthy", g.rt);
+    f.leases.add(g.lease);
+    f.sample();
+    f.start();
+    g.start(otherId);
+    f.prompt("private", "approval");
+    g.prompt("existing", "question");
+    const wait = { threadId, turnId: otherId, approval: false, question: true };
+    delete f.session.serverRequestRouter.pendingByNativeKey;
+    assert.deepEqual(f.sample(), [wait]);
+    assert.equal(f.issues[0].member, "serverRequestRouter.pendingByNativeKey");
+    assert.equal(f.settledApproval({ sessionId: "bad", interactionId: "private" }), undefined);
+    Object.defineProperty(f.rt, "peekModel", { get() { throw Error("private message"); }, configurable: true });
+    assert.deepEqual(f.sample(), [wait]);
+    assert.equal(f.issues[0].member, "peekModel");
+    assert.doesNotMatch(JSON.stringify(f.issues), /private/);
+    assert.equal(f.listeners.size, 0);
+    assert.equal(g.listeners.size, 3);
+    g.pending.clear();
+    g.finish();
+    f.sample();
+    assert.deepEqual(f.reads, [{ ...completed, turnId: otherId }]);
+    Object.defineProperty(f.rt, "peekModel", { value: f.model });
+    f.pending.clear();
+    f.finish();
+    f.sample();
+    assert.deepEqual(f.issues, []);
+    assert.deepEqual(f.reads, [{ ...completed, turnId: otherId }]);
+    f.dispose();
+});
+
+test("hover faults keep saved names and clear on the next successful lookup", () => {
+    const { f, manager, tab } = tabFixture();
+    const previous = manager.getTabIdentities;
+    manager.getTabIdentities = () => { throw Error("secret title"); };
+    f.sample();
+    assert.deepEqual(f.issues, []);
+    assert.equal(lookup(f).get("wanted"), f.metadata.title);
+    f.sample();
+    assert.equal(f.issues[0].member, "getTabIdentities");
+    assert.doesNotMatch(JSON.stringify(f.issues), /secret|标题|标签/);
+    manager.getTabIdentities = previous;
+    f.titles(titleKey, new Set(["unrelated"]));
+    assert.equal(f.issues[0]?.member, "getTabIdentities");
+    assert.equal(lookup(f).get("wanted"), tab.label);
+    assert.deepEqual(f.issues, []);
+    delete f.plugin.chatHost.getConversationList;
+    assert.equal(lookup(f).get("wanted"), tab.label);
+    assert.equal(f.issues[0].member, "chatHost.getConversationList");
+    f.visit();
+    assert.deepEqual(f.reads, [completed]);
+    f.dispose();
+});
+
+test("polls skip expensive Claudian snapshots and message list copies until needed", () => {
+    const f = fixture();
+    let snapshots = 0;
+    let messages = 0;
+    const list = f.model.state.messages;
+    Object.defineProperty(f.model.state, "messages", { get() { messages++; return list; } });
+    Object.defineProperty(f.rt.executionCoordinator, "snapshot", { get() { snapshots++; return null; } });
+    f.doc.hasFocus = () => false;
+    f.sample();
+    f.doc.hasFocus = () => true;
+    f.model.hydrationState = "loading";
+    f.sample();
+    assert.deepEqual([snapshots, messages], [0, 0]);
+    f.model.hydrationState = "ready";
+    f.sample();
+    assert.deepEqual([snapshots, messages], [1, 1]);
+    assert.deepEqual(f.reads, [completed]);
+    f.dispose();
+});
+
+test("an unrelated lease cannot interrupt a healthy binding to the same native thread", () => {
+    const f = fixture();
+    const broken = { ...f.lease, session: { ...f.session }, isCurrent() { throw Error("wrong session"); } };
+    f.leases.add(broken);
+    f.start();
+    f.prompt("allow", "approval");
+    assert.deepEqual(f.sample(), [{ threadId, turnId, approval: true, question: false }]);
+    assert.deepEqual(f.issues, []);
+    assert.equal(f.listeners.size, 3);
+    f.dispose();
+});
+
+test("a released run with a missing cancellation flag cannot certify completion", () => {
+    const f = fixture();
+    const active = f.start();
+    f.sample();
+    f.finish();
+    delete active.run.isCancellationRequested;
+    f.sample();
+    assert.deepEqual(f.reads, []);
+    assert.equal(f.issues[0]?.member, "activeRun.run.isCancellationRequested");
+    f.dispose();
+});
+
+test("a missing native completion status is visible and the next verified run can recover", () => {
+    const f = fixture();
+    const active = f.start();
+    f.sample();
+    f.finish();
+    delete active.native.completion.status;
+    f.sample();
+    assert.equal(f.issues[0]?.member, "activeRun.native.completion.status");
+    f.visit();
+    assert.deepEqual(f.reads, []);
+    f.start(otherId);
+    f.sample();
+    f.finish();
+    f.sample();
+    assert.deepEqual(f.issues, []);
+    assert.deepEqual(f.reads, [{ ...completed, turnId: otherId }]);
+    f.dispose();
+});
+
+test("an invalid pending prompt disables waits only until the next valid sample", () => {
+    const f = fixture();
+    f.start();
+    f.prompt("allow", "approval");
+    f.prompt("ask", "question");
+    delete f.pending.get("ask").kind;
+    assert.deepEqual(f.sample(), []);
+    assert.equal(f.issues[0]?.member, "inlinePrompts.pending.kind");
+    assert.equal(f.settledApproval({ sessionId: "internal", interactionId: "allow" }), undefined);
+    f.pending.clear();
+    f.finish();
+    f.sample();
+    assert.deepEqual(f.issues, []);
+    assert.deepEqual(f.reads, [completed]);
+    f.dispose();
+});
+
+test("asynchronous replacements for synchronous APIs are reported and never trusted", () => {
+    for (const [member, change] of [
+        ["sessionRuntimes.getAll", f => f.plugin.sessionRuntimes.getAll = async () => [f.rt]],
+        ["sessionRuntimes.get", f => f.plugin.sessionRuntimes.get = async () => f.rt],
+        ["peekModel", f => f.rt.peekModel = Promise.resolve(f.model)]
+    ]) {
+        const view = fixture();
+        view.start();
+        view.prompt("approve", "approval");
+        change(view);
+        assert.deepEqual(view.sample(), []);
+        assert.equal(view.issues[0]?.member, member);
+        assert.equal(view.listeners.size, 0);
+        view.dispose();
+    }
+    const { f, manager } = tabFixture();
+    manager.isTabLive = async () => true;
+    assert.equal(lookup(f).get("wanted"), f.metadata.title);
+    assert.equal(f.issues[0]?.member, "isTabLive");
+    f.plugin.chatHost.getConversationMetadata = async () => f.metadata;
+    f.visit();
+    assert.deepEqual(f.reads, []);
+    assert.ok(f.issues.some(issue => issue.member === "chatHost.getConversationMetadata"));
+    f.dispose();
+});
+
+test("temporary interface errors identify the throwing call without its arguments or exception", () => {
+    const fail = () => { throw Error("private session and path"); };
+    for (const [member, breakCall] of [
+        ["presentation.isVisible", f => f.model.presentation.isVisible = fail],
+        ["executionCoordinator.snapshot", f => Object.defineProperty(f.rt.executionCoordinator, "snapshot", { get: fail })],
+        ["chatHost.getConversationMetadata", f => f.plugin.chatHost.getConversationMetadata = fail],
+        ["executionBindings.get", f => f.plugin.chatHost.executionPersistence.executionBindings.get = fail],
+        ["activeRun", f => Object.defineProperty(f.session, "activeRun", { get: fail })],
+        ["lease.isCurrent", f => f.lease.isCurrent = fail],
+        ["executionCoordinator.isEventContextCurrent", f => f.rt.executionCoordinator.isEventContextCurrent = fail],
+        ["scope.threads.get", f => f.session.connection.scope.threads.get = fail]
+    ]) {
+        const f = fixture("private");
+        f.start();
+        breakCall(f);
+        f.sample();
+        assert.deepEqual(f.issues, [{ area: "activity", member, temporary: true }], member);
+        assert.deepEqual(f.reads, []);
+        f.dispose();
+    }
 });
