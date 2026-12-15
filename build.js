@@ -12,14 +12,16 @@ if (manifest.id !== "stellatide-bridge" || manifest.id !== pkg.name ||
 
 // Obsidian loads a single main.js. Keep the host and Node imports external.
 // Normalizing before bundling gives identical output from LF and CRLF clones.
-const read = name => fs.readFileSync(path.join(__dirname, "src", name + ".js"), "utf8").replace(/\r\n/g, "\n");
-let source = read("main");
+const read = file => fs.readFileSync(path.join(__dirname, file), "utf8").replace(/\r\n/g, "\n");
+let source = read("src/main.js");
 for (const name of ["claudian", "transport", "titles"]) {
     const declaration = 'require("./' + name + '")';
     if (!source.includes(declaration)) throw new Error("Missing import " + name);
     source = source.replace(declaration, () =>
-        '(() => {\nconst module = { exports: {} };\n' + read(name) + '\nreturn module.exports;\n})()');
+        '(() => {\nconst module = { exports: {} };\n' + read("src/" + name + ".js") + '\nreturn module.exports;\n})()');
 }
 if (/require\(["']\.\.?\//.test(source)) throw new Error("Unbundled relative import");
-fs.writeFileSync(path.join(__dirname, "main.js"), source);
+// Obsidian only installs the runtime files, so keep the MIT notices in the bundle.
+const license = read("LICENSE").trimEnd();
+fs.writeFileSync(path.join(__dirname, "main.js"), "/*!\n" + license + "\n*/\n" + source);
 console.log("Built " + manifest.name + " " + manifest.version);
