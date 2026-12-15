@@ -1,0 +1,59 @@
+name: Bridge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Test and build on Windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: npm ci --offline --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: git diff --exit-code -- manifest.json package.json package-lock.json
+      - name: Save the two Obsidian files
+        uses: actions/upload-artifact@v7
+        with:
+          name: stellatide-bridge
+          path: |
+            main.js
+            manifest.json
+          if-no-files-found: error
+
+  reproducibility:
+    name: Rebuild and compare on Linux
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: npm ci --offline --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - uses: actions/download-artifact@v8
+        with:
+          name: stellatide-bridge
+          path: windows
+          digest-mismatch: error
+      - name: Require byte-identical release files
+        run: |
+          cmp main.js windows/main.js
+          cmp manifest.json windows/manifest.json
+          sha256sum main.js manifest.json
